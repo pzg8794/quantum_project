@@ -116,6 +116,39 @@ class CPursuitNeuralUCB(EXPNeuralUCB):
 
 
 
+class iCEpochGreedyNeuralUCB(CPursuitNeuralUCB):
+    """EpochGreedy path selection with NeuralUCB action selection."""
+
+    def __init__(self, configs, X_n, reward_list, frame_number, attack_list,
+                 capacity, mode='neural', beta=1.0, verbose=False):
+        if mode != 'neural':
+            raise ValueError('iCEpochGreedyNeuralUCB requires neural mode')
+        super().__init__(configs, X_n, reward_list, frame_number, attack_list,
+                         capacity, mode=mode, beta=beta, verbose=verbose)
+        self.epoch_selector = CMAB(
+            bandit='epochgreedy', n_arms=self.num_groups,
+            n_experts=4, n_features=self.n_features
+        )
+
+    def select_group(self, frame):
+        decisions = sum(self.group_counts) - self.num_groups
+        epoch = math.isqrt(decisions)
+        explore = decisions < self.num_groups or decisions == epoch ** 2
+        estimates = np.divide(self.group_rewards, self.group_counts)
+        context = None if explore else self.X_n
+        selected_group = self.epoch_selector.pickArm(
+            hypothesis=estimates, context=context
+        )
+        mediator = getattr(self.configs, 'routing_fairness_mediator', None)
+        if mediator is not None and not explore:
+            selected_group = mediator.select_route(
+                selected_group, estimates, [count - 1 for count in self.group_counts],
+                [route for route, actions in enumerate(self.X_n) if len(actions)]
+            )
+        probabilities = np.full(self.num_groups, 1 / self.num_groups) if explore else None
+        return int(selected_group), probabilities
+
+
 class iCPursuitNeuralUCB(CPursuitNeuralUCB):
     """
     Informative CPursuitNeuralUCB: Enhances CPursuitNeuralUCB with iCMAB's 

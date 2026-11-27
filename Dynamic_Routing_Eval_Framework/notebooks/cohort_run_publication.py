@@ -1,16 +1,127 @@
 import base64
+from copy import deepcopy
 import hashlib
 import json
 import re
+import time
 from urllib.error import HTTPError
 
 from cohort_versions import CohortVersions
 from p155_github_checkpoint_store import CohortCheckpointSearch, GitHubCheckpointStore
 
 
+def seed_registered_workflow(document, display_name, version, snapshots):
+    from daqr.pipeline.creation import PipelineSettings, initial_workflow
+
+    plan, settings, binding = (version[key] for key in ('plan', 'settings', 'executionBinding'))
+    same_execution = (document.get('executionBinding') or {}).get('executionId') == binding['executionId']
+    scales = tuple(dict.fromkeys(float(cohort[1:-2] if cohort.endswith('Tb') else cohort[1:-1])
+                                for cohort in plan['cohorts']))
+    seed = initial_workflow(int(binding['storage']['pipelineId']), PipelineSettings(
+        name=display_name, runs=plan['runs'], base_frames=settings['base_frames'],
+        frame_step=settings['frame_step'], attack_intensity=settings['attack_intensity'],
+        physics_model=settings['physics_model'], allocators=plan['allocators'], threats=plan['threats'],
+        models=plan['models'], scales=scales))
+    if not set(plan['cohorts']) <= set(seed['plan']['cohorts']):
+        raise ValueError('Registered cohort is outside the initialized scope')
+    observed = document.get('allocators', {}) if same_execution else {}
+    for allocator, allocation in seed['allocators'].items():
+        saved = observed.get(allocator, {}).get('cohorts', {})
+        allocation['cohorts'] = {cohort: allocation['cohorts'][cohort] for cohort in plan['cohorts']}
+        for cohort, node in allocation['cohorts'].items():
+            previous = saved.get(cohort, {}).get('threats', {})
+            records = snapshots.get(cohort, {})
+            for threat, attack in node['threats'].items():
+                for position, experiment in attack['experiments'].items():
+                    prior = previous.get(threat, {}).get('experiments', {}).get(position, {})
+                    if prior:
+                        experiment['state'] = prior['state']
+                        for model in plan['models']:
+                            experiment['models'][model].update(prior.get('models', {}).get(model, {}))
+                    saved_run = records.get(f'{allocator}/{threat}/{position}', {})
+                    if (experiment['state'] != 'running' and (saved_run.get('state')
+                            or (saved_run.get('recoveredState') or {}).get('kind') == 'completed-results-only')):
+                        experiment['state'] = 'done'
+                        for model in experiment['models'].values():
+                            model['state'] = 'done'
+    stages = seed['stageStatus']
+    stages['cohorts']['expected'] = len(plan['allocators']) * len(plan['cohorts'])
+    stages['experiments']['expected'] = stages['cohorts']['expected'] * len(plan['threats'])
+    stages['models']['expected'] = stages['experiments']['expected'] * len(plan['models'])
+    stages['evaluators'] = {name: deepcopy(stages[name]) for name in ('allocators', 'experiments', 'models')}
+    for name in ('experiments', 'models'):
+        stages[name].pop('expected')
+    result = deepcopy(document)
+    if not same_execution:
+        for key in ('runtime', 'state', 'status', 'readiness', 'collected'):
+            result.pop(key, None)
+    result.setdefault('readiness', seed['readiness'])
+    result.update(displayName=display_name, executionBinding=deepcopy(binding),
+                  plan=deepcopy(plan), settings=deepcopy(settings), allocators=seed['allocators'],
+                  stageStatus=stages)
+    return result
+
+
+def publish_registered_workflow(tracker, display_name, version, snapshots, *, preserve_heartbeat=False,
+                                source=None, initial_snapshot=None):
+    from tae_background_status import reconcile_cohort_report
+
+    if getattr(tracker, 'local_only', False) is True:
+        tracker.document = seed_registered_workflow(
+            tracker.document if source is None else source, display_name, version, snapshots)
+        return tracker.write_live_status()
+
+    for attempt in range(4):
+        head, index, previous = (initial_snapshot if attempt == 0 and initial_snapshot is not None
+                                 else tracker.store.load(tracker.pipeline))
+        entry = index[tracker.pipeline]
+        heartbeat = entry.get('runnerStatus') or {}
+        running = heartbeat.get('state') == 'running'
+        if running and time.time() - heartbeat.get('updated', 0) < heartbeat.get('heartbeatTimeout', 180):
+            raise RuntimeError('Workflow activation deferred while a runner owns this pipeline')
+        initialized = seed_registered_workflow(previous, display_name, version, snapshots)
+        tracker.head, tracker.index, tracker.document = head, index, initialized
+        if (initial_snapshot is not None and not running and previous.get('plan') == initialized['plan']
+                and previous.get('executionBinding') == initialized['executionBinding']):
+            return
+        if initialized == previous and not running:
+            return
+        projected = dict(entry, allocators=reconcile_cohort_report(initialized, {}, snapshots))
+        if not preserve_heartbeat:
+            projected.pop('runnerStatus', None)
+        tracker.pending = True
+        try:
+            tracker.head, tracker.index = tracker.store.publish(
+                head, dict(index, **{tracker.pipeline: projected}), initialized, tracker.files())
+        except RuntimeError:
+            if attempt == 3:
+                raise
+        else:
+            tracker.pending = False
+            return
+
+
 class SharedCohortStore(CohortVersions):
-    def __init__(self, repository=GitHubCheckpointStore.shared_repository):
-        GitHubCheckpointStore.__init__(self, repository)
+    def __init__(self, repository=GitHubCheckpointStore.shared_repository, *, wait_for_quota=False):
+        GitHubCheckpointStore.__init__(self, repository, wait_for_quota=wait_for_quota)
+
+    def prepare_launch(self, pipeline, execution, cohorts):
+        cohorts = tuple(cohorts)
+        if (not re.fullmatch(r'pipeline-[1-9][0-9]*', pipeline)
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', execution)
+                or any(cohort not in self.cohorts for cohort in cohorts)):
+            raise ValueError('Invalid pipeline/cohort execution identity')
+
+        def register(index):
+            if pipeline in index['pipelines']:
+                return False
+            index['pipelines'][pipeline] = dict(execution=execution, cohorts={})
+            return True
+
+        self.update_index(register)
+        index = self._read_index('index.json', self.ref('heads/main'))
+        execution = index['pipelines'][pipeline]['execution']
+        return {cohort: self.open_run(pipeline, execution, cohort) for cohort in cohorts}
 
     @staticmethod
     def encode(document):
@@ -26,6 +137,17 @@ class SharedCohortStore(CohortVersions):
 
     def tree(self, commit):
         return self._api('/git/commits/' + commit)['tree']['sha']
+
+    def pipeline_cohorts(self, pipeline_key, execution_id):
+        head = self.ref('heads/main')
+        version = self._read_index('index.json', head)['pipelines'][pipeline_key]
+        if version['execution'] != execution_id:
+            raise ValueError('Wrong pipeline execution')
+        for cohort, reference in version['cohorts'].items():
+            if (cohort not in self.cohorts or reference['branch'] != 'cohort/' + cohort
+                    or not re.fullmatch('[0-9a-f]{40}', reference['commit'])):
+                raise ValueError('Invalid pinned cohort reference')
+        return version['cohorts']
 
     def advance(self, ref, commit):
         self._api('/git/refs/' + ref, payload=dict(sha=commit, force=False), method='PATCH')
@@ -144,12 +266,105 @@ class RunCohort:
             return None
         return self.store.read(self.head, item['path'], item['size'], item['sha256'])
 
+    def _adopt_run(self, current):
+        self.head, self.branch = current.head, current.branch
+        self.prior, self.experiments = current.prior, current.experiments
+
+    def refresh(self):
+        branch = 'runs/{pipeline}/{execution}/{cohort}'.format(**self.identity)
+        head = self.store.ref('heads/' + branch)
+        if head is None:
+            raise LookupError('Registered cohort run branch is unavailable')
+        if head != self.head or branch != self.branch:
+            self._adopt_run(self.store.open_run(**self.identity))
+
+    def publish_finished(self, key, checkpoint, *, log=None, models=None, evaluator=None):
+        from daqr.config.experiment_reservations import claim_experiment, release_experiment
+
+        reservation = claim_experiment(self.store, self.identity, '_publish', self.head)
+        if reservation is None:
+            raise RuntimeError('Another worker is publishing this cohort; retain staging and retry')
+        try:
+            latest = self.store.open_run(**self.identity)
+            if (latest.prior and latest.head != latest.prior['commit']
+                    and latest.head != getattr(self, '_pending_finished_head', None)):
+                raise RuntimeError('Cohort has unpublished work; reconcile it before updating the pin')
+            self._adopt_run(latest)
+            self.save_finished(key, checkpoint, log=log, models=models, evaluator=evaluator)
+            self._pending_finished_head = self.head
+            self.publish()
+            self._pending_finished_head = None
+        finally:
+            try:
+                release_experiment(self.store, reservation)
+            except Exception as error:
+                print(f'{reservation}: publication reservation cleanup pending — {error}', flush=True)
+
+    def read_model_addition(self, key, model):
+        record = self.experiments[key]
+        item = record.get('modelResults', {}).get(model)
+        if item is None:
+            return None
+        if item['stateSha256'] != record['state']['sha256']:
+            raise ValueError(f'Model result is not for the pinned runner: {key}/{model}')
+        return self.store.read(self.head, item['path'], item['size'], item['sha256'])
+
+    @staticmethod
+    def reconstructed_state(key, recovered, body):
+        if recovered.get('kind') != 'completed-results-only' or not 0 < len(body) <= 50 * 1024**2:
+            raise ValueError('Expected a runner reconstructed from pinned results')
+        return dict(path=f'experiments/{key}/reconstructed-runner.pkl', size=len(body),
+                    sha256=hashlib.sha256(body).hexdigest(), reconstructedFrom=recovered['sha256'])
+
+    def save_model_additions(self, additions, *, reconstructed=None):
+        experiments, files, references = dict(self.experiments), {}, []
+        for key, model, state_sha, data in additions:
+            if (not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[1-9][0-9]*', key)
+                    or not re.fullmatch(r'[A-Za-z0-9_-]+', model)):
+                raise ValueError('Invalid experiment or model identity')
+            record = experiments[key]
+            if reconstructed and key in reconstructed:
+                body = reconstructed[key]
+                reference = self.reconstructed_state(key, record['recoveredState'], body)
+                if 'state' not in record:
+                    record = {**record, 'state': reference}
+                    files[reference['path']] = body
+                    references.append(reference)
+                elif record['state'] != reference:
+                    raise ValueError(f'Refusing to replace a pinned runner: {key}')
+            if record.get('state', {}).get('sha256') != state_sha:
+                raise ValueError(f'Original runner changed: {key}')
+            path = f'experiments/{key}/model-results/{model}.pkl.gz'
+            reference = dict(path=path, size=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                             stateSha256=state_sha)
+            supplements = dict(record.get('modelResults', {}))
+            if model in supplements:
+                if supplements[model] != reference:
+                    raise ValueError(f'Refusing to replace an existing model result: {key}/{model}')
+                continue
+            supplements[model] = reference
+            experiments[key] = {**record, 'modelResults': supplements}
+            files[path] = data
+            references.append(reference)
+        if not files:
+            return False
+        files['run.json'] = self.store.encode(dict(self.identity, experiments=experiments))
+        head, _ = self.store._commit(self.head, self.store.tree(self.head), files, 'Add missing model results')
+        for item in references:
+            self.store.read(head, item['path'], item['size'], item['sha256'])
+        self.store.advance('heads/' + self.branch, head)
+        self.head, self.experiments = head, experiments
+        return True
+
     def save_finished(self, key, checkpoint, log=None, *, models=None, evaluator=None):
         if not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[1-9][0-9]*', key):
             raise ValueError('Expected allocator/threat/experiment-number')
-        if checkpoint.suffix != '.pkl':
-            raise ValueError('Expected an original experiment checkpoint')
         files, record = {}, dict(self.experiments.get(key, {}))
+        if checkpoint is None:
+            if not record.get('state') or models is not None:
+                raise ValueError('Metadata updates require an existing experiment checkpoint')
+        elif checkpoint.suffix != '.pkl':
+            raise ValueError('Expected an original experiment checkpoint')
         for kind, source in (('state', checkpoint), ('log', log)):
             if source is None:
                 continue

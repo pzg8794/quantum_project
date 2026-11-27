@@ -129,6 +129,7 @@ Icon
 
 # notebooks
 *.ipynb
+!/Dynamic_Routing_Eval_Framework/notebooks/Routing_Fairness_Mediation_Pilot.ipynb
 .ipynb_checkpoints/
 Dynamic_Routing_Eval_Framework/notebooks/generated/
 

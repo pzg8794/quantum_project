@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import pickle
 import re
+from subprocess import TimeoutExpired
 from threading import RLock, Timer
 import time
 from uuid import uuid4
@@ -139,7 +140,28 @@ def cohort_progress(document, report, snapshots, runner_models=None, *, cohort_c
         ('experiments', done_experiments, experiment_count), ('models', done_models, experiment_count * len(models)))}
 
 
-def reconcile_index(store, cohort_store, *, pipeline=None, apply=False, active_progress_only=False):
+def running_threat(document, snapshots, allocator, cohort, counts):
+    observed = (document.get('allocators', {}).get(allocator, {}).get('cohorts', {})
+                .get(cohort, {}).get('threats', {}))
+    published = snapshots.get(cohort, {})
+    for threat, count in reversed(tuple(counts.items())):
+        if count['current'] == count['expected']:
+            return None
+        positions = observed.get(threat, {}).get('experiments', {})
+        for position in range(count['expected'], 0, -1):
+            saved = positions.get(str(position), {})
+            record = published.get(f'{allocator}/{threat}/{position}', {})
+            if record.get('state') or saved.get('state') == 'done':
+                break
+            if record or saved.get('state') in {'running', 'resume'}:
+                return threat
+        if count['current']:
+            return threat
+    return None
+
+
+def reconcile_index(store, cohort_store, *, pipeline=None, apply=False, active_progress_only=False,
+                    local_running=None):
     if active_progress_only and pipeline is None:
         raise ValueError('An explicit pipeline is required for active progress repair')
     head = store.api('git/ref/heads/main')['object']['sha']
@@ -165,6 +187,9 @@ def reconcile_index(store, cohort_store, *, pipeline=None, apply=False, active_p
             raise ValueError('Workflow identity differs: ' + identity)
         key = 'pipeline-' + identity.split('_')[1]
         cohort_entry = cohort_pipelines.get(key, {})
+        execution = (document.get('executionBinding') or {}).get('executionId')
+        if execution and cohort_entry.get('execution') != execution:
+            cohort_entry = cohort_entry.get('versions', {}).get(execution, {})
         snapshots = {}
         runner_models = {}
         reader = None
@@ -242,7 +267,15 @@ def reconcile_index(store, cohort_store, *, pipeline=None, apply=False, active_p
                 previous_cohort = previous_status.get('allocators', {}).get(allocator, {}).get('cohorts', {}).get(cohort)
                 indexed = cohort_counts.get(allocator, {}).get(cohort, {}).get('threats')
                 if cohort in snapshots and indexed is not None:
-                    active_group[cohort] = dict(previous_cohort or {}, experiments=indexed)
+                    threat = running_threat(document, snapshots, allocator, cohort, indexed)
+                    saved_threat = ((previous_cohort or {}).get('experiments') or {}).get(threat)
+                    remote_run = local_running is not None and identity not in local_running
+                    if saved_threat and saved_threat.get('current', 0) > 0 and not remote_run:
+                        indexed = dict(indexed, **{threat: saved_threat})
+                    active_group[cohort] = dict(previous_cohort or {}, experiments=indexed,
+                                                activeThreat=threat)
+                    active_group[cohort]['progress'] = {
+                        key: sum(count[key] for count in indexed.values()) for key in ('current', 'expected')}
                 elif previous_cohort is None:
                     active_group.pop(cohort, None)
                 else:
@@ -250,7 +283,7 @@ def reconcile_index(store, cohort_store, *, pipeline=None, apply=False, active_p
                 active_counts = cohort_counts.get(allocator, {}).get(cohort, {})
                 for category, field, name in (('experiments', 'progress', 'experiment'),
                                               ('models', 'modelProgress', 'model')):
-                    saved_count = (previous_cohort or {}).get(field)
+                    saved_count = (active_group.get(cohort) or {}).get(field)
                     if saved_count and category in active_counts:
                         status['runPositions'][name]['current'] += saved_count['current'] - active_counts[category]['current']
                     else:
@@ -284,11 +317,11 @@ def reconcile_index(store, cohort_store, *, pipeline=None, apply=False, active_p
             before, current = original[identity], merged.get(identity)
             if before == current:
                 return True
-            if current is None or active_progress_only:
+            if current is None:
                 return False
             old_heartbeat = before.get('runnerStatus') or {}
             new_heartbeat = current.get('runnerStatus') or {}
-            scope = ('heartbeatKey', 'state', 'allocator', 'cohort')
+            scope = ('heartbeatKey', 'execution', 'state', 'allocator', 'cohort', 'phase')
             return (old_heartbeat.get('state') == 'running'
                     and all(old_heartbeat.get(key) == new_heartbeat.get(key) for key in scope)
                     and all(before.get(key) == current.get(key)
@@ -310,13 +343,16 @@ def reconcile_index(store, cohort_store, *, pipeline=None, apply=False, active_p
     return results
 
 
-def reported_experiments(store, cohort_store, pipeline, entry, scopes):
+def reported_experiments(store, cohort_store, pipeline, entry, scopes, *, expected_execution=None):
     def read(client, endpoint):
         return json.loads(base64.b64decode(client.api(endpoint)['content']))
 
     document = read(store, 'contents/workflow.json?ref=' + entry['version'])
     if document.get('pipeline') != pipeline:
         raise ValueError('Workflow identity differs')
+    execution = (document.get('executionBinding') or {}).get('executionId')
+    if expected_execution is not None and execution != expected_execution:
+        raise ValueError('Status delta belongs to a different workflow execution')
     plan = document.get('plan') or {}
     runs, threats = plan.get('runs'), plan.get('threats')
     if type(runs) is not int or runs < 1 or not threats:
@@ -324,6 +360,8 @@ def reported_experiments(store, cohort_store, pipeline, entry, scopes):
     key = 'pipeline-' + pipeline.split('_')[1]
     index = read(cohort_store, 'contents/index.json?ref=main')
     registered = index['pipelines'].get(key, {})
+    if execution and registered.get('execution') != execution:
+        registered = registered.get('versions', {}).get(execution, {})
     snapshots = {}
     result = {}
     for allocator, cohort in scopes:
@@ -353,6 +391,8 @@ def reported_experiments(store, cohort_store, pipeline, entry, scopes):
 
 
 def publish_cohort_event(store, event, *, cohort_store=None):
+    from daqr.config.pipeline_backup_index import GitHubUnavailable
+
     pipeline = event['pipeline']
     if not re.fullmatch(r'Pipeline_[1-9][0-9]*', pipeline):
         raise ValueError('A registered pipeline ID is required')
@@ -367,6 +407,9 @@ def publish_cohort_event(store, event, *, cohort_store=None):
         runtime = entry.get('runnerStatus') or {}
         owner = runtime.get('heartbeatKey')
         if owner != event['heartbeatKey'] and runtime.get('state') == 'running':
+            if (runtime.get('execution') == event['execution'] and runtime.get('experimentReservations') is True
+                    and event.get('experimentReservations') is True):
+                return
             raise RuntimeError('Another execution owns the running workflow entry')
         if owner == event['heartbeatKey'] and runtime.get('sequence', -1) >= event['sequence']:
             return
@@ -374,8 +417,12 @@ def publish_cohort_event(store, event, *, cohort_store=None):
         if cohort_store is not None:
             try:
                 scopes = [(allocator, cohort) for allocator, cohort, _ in event['cohorts']]
-                experiment_counts = reported_experiments(store, cohort_store, pipeline, entry, scopes)
+                expected = event['execution'] if event.get('reporting') == 'cohort-boundary' else None
+                experiment_counts = reported_experiments(store, cohort_store, pipeline, entry, scopes,
+                                                         expected_execution=expected)
             except (RuntimeError, ValueError, KeyError, OSError) as error:
+                if event.get('reporting') == 'cohort-boundary':
+                    raise
                 print(f'{pipeline} experiment progress publication pending: {error}', flush=True)
         for allocator, cohort, state in event['cohorts']:
             report = entry.setdefault('allocators', {}).setdefault(allocator, {}).setdefault('cohorts', {})
@@ -397,6 +444,12 @@ def publish_cohort_event(store, event, *, cohort_store=None):
                 'content': base64.b64encode(payload).decode(),
             }, method='PUT')
             return
+        except GitHubUnavailable:
+            if event.get('reporting') == 'cohort-boundary':
+                raise
+            if attempt == 3:
+                raise
+            time.sleep(2 ** attempt)
         except RuntimeError:
             if attempt == 3:
                 raise
@@ -404,7 +457,8 @@ def publish_cohort_event(store, event, *, cohort_store=None):
 
 
 class BackgroundWorkflowStatus:
-    def __init__(self, store, pipeline, execution, *, heartbeat_interval=60):
+    def __init__(self, store, pipeline, execution, *, heartbeat_interval=60, cohort_boundary=False,
+                 experiment_reservations=False):
         from daqr.config.pipeline_backup_index import GitHubBackupIndexStore
 
         self.store = store
@@ -419,12 +473,15 @@ class BackgroundWorkflowStatus:
         self.completed = None
         self.incomplete = False
         self.heartbeat_interval = heartbeat_interval
+        self.experiment_reservations = experiment_reservations
+        self.cohort_boundary = cohort_boundary
         self.lock = RLock()
         self.timer = None
         self.latest = None
         self.pending = None
         self.closed = False
         self.changes = {}
+        self.published_changes = {}
 
     @classmethod
     def for_pipeline(cls, store, number):
@@ -437,6 +494,12 @@ class BackgroundWorkflowStatus:
     def start(self, allocator, cohort):
         if self.active == (allocator, cohort):
             return
+        if self.cohort_boundary:
+            first = self.active is None
+            self.active = (allocator, cohort)
+            if first:
+                self.report(allocator, cohort)
+            return
         if self.active is not None and self.completed is None:
             self.incomplete = True
             self.report(*self.active, state='stopped')
@@ -446,6 +509,14 @@ class BackgroundWorkflowStatus:
 
     @best_effort_status
     def finish_cohort(self, *, complete):
+        if self.cohort_boundary:
+            allocator, cohort = self.active
+            self.incomplete |= not complete
+            self.completed = self.active if complete else None
+            with self.lock:
+                self.latest = dict(allocator=allocator, cohort=cohort, state='running', phase='cohort-done')
+                self._submit([(allocator, cohort, 'done' if complete else 'stopped')])
+            return
         if complete:
             self.completed = self.active
         else:
@@ -496,7 +567,7 @@ class BackgroundWorkflowStatus:
                 self.timer.cancel()
                 self.timer = None
             future = self._submit(changes)
-            if state == 'running' and self.timer is None:
+            if not self.cohort_boundary and state == 'running' and self.timer is None:
                 self._schedule_heartbeat()
             return future
 
@@ -508,9 +579,34 @@ class BackgroundWorkflowStatus:
                      runner=self.runner, heartbeatKey=f'{self.pipeline}/{self.runner}',
                      updated=time.time(), heartbeatTimeout=self.heartbeat_interval * 3,
                      cohorts=[(*scope, state) for scope, state in self.changes.items()], **self.latest)
-        self.pending = self.worker.submit(publish_cohort_event, self.store, event, cohort_store=self.cohort_store)
+        if self.experiment_reservations:
+            event['experimentReservations'] = True
+        if self.cohort_boundary:
+            event['reporting'] = 'cohort-boundary'
+        if self.cohort_boundary:
+            self.pending = self.worker.submit(self._publish_boundary, event)
+        else:
+            self.pending = self.worker.submit(publish_cohort_event, self.store, event, cohort_store=self.cohort_store)
         self.pending.add_done_callback(self._report_result)
         return self.pending
+
+    def _publish_boundary(self, event):
+        from daqr.config.pipeline_backup_index import GitHubUnavailable
+
+        with self.lock:
+            changes = [(allocator, cohort, state) for allocator, cohort, state in event['cohorts']
+                       if self.published_changes.get((allocator, cohort)) != state]
+        if not changes and event.get('phase') == 'cohort-done':
+            return
+        delta = dict(event, cohorts=changes)
+        try:
+            publish_cohort_event(self.store, delta, cohort_store=self.cohort_store)
+        except (GitHubUnavailable, TimeoutExpired, ConnectionError):
+            from daqr.config.workflow_status_drive import WorkflowStatusDrive
+            WorkflowStatusDrive().save(delta)
+            return
+        with self.lock:
+            self.published_changes.update(((allocator, cohort), state) for allocator, cohort, state in changes)
 
     def _schedule_heartbeat(self):
         self.timer = Timer(self.heartbeat_interval, self._heartbeat)

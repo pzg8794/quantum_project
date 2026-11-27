@@ -10,6 +10,7 @@ import tempfile
 import time
 import stat
 import subprocess
+import sys
 
 from .pipeline_backup_index import GitHubBackupIndexStore, encoded_index
 from .pipeline_storage import read_private_json
@@ -752,14 +753,19 @@ class WorkflowStore(GitHubBackupIndexStore):
         raise RuntimeError('Workflow index changed repeatedly; publication pending')
 
 
+def use_local_run_status():
+    return sys.platform == 'darwin'
+
+
 class TAEWorkflow:
-    def __init__(self, pipeline, store=None, *, defer_git=False):
+    def __init__(self, pipeline, store=None, *, defer_git=False, local_only=False):
         self.pipeline = safe_key(pipeline)
         self.store = store or WorkflowStore()
+        self.local_only = local_only
         self.status_root = Path(os.environ.get('TAE_STATUS_ROOT', str(Path(tempfile.gettempdir()) / 'tae-workflow-status')))
         self.head, self.index = None, {}
         self.document = dict(pipeline=self.pipeline, allocators={})
-        if defer_git:
+        if defer_git or local_only:
             path = self.status_root / (self.pipeline + '.json')
             if path.exists():
                 previous = read_private_json(path, 1024 * 1024)
@@ -793,10 +799,7 @@ class TAEWorkflow:
         try:
             return self._write_live_status(synced)
         except Exception as error:
-            try:
-                print('TAE local status publication pending:', error)
-            except Exception:
-                pass
+            _report_pending('TAE local status publication pending:', error)
             return None
 
     def _write_live_status(self, synced=False):
@@ -921,6 +924,9 @@ class TAEWorkflow:
 
     def flush(self):
         if self.pending:
+            if self.local_only:
+                self.pending = self.write_live_status() is None
+                return
             self.ensure_source()
             try:
                 self.head, self.index = self.store.publish(self.head, self.index, self.document, self.files())
@@ -938,6 +944,13 @@ _PIPELINE_STATUS_HEADS = {}
 _OBSERVING = set()
 
 
+def _report_pending(*message):
+    try:
+        print(*message, flush=True)
+    except Exception:
+        pass
+
+
 def track_pipeline_runtime(binding):
     pipeline = 'Pipeline_' + binding['pipelineId']
     def decorate(function):
@@ -948,11 +961,11 @@ def track_pipeline_runtime(binding):
             except BaseException:
                 tracker = _WORKFLOWS.get(pipeline)
                 if tracker is not None and getattr(tracker, 'runtime', None):
-                    tracker.runtime.update(state='stopped', phase='pipeline-error', updated=time.time())
                     try:
+                        tracker.runtime.update(state='stopped', phase='pipeline-error', updated=time.time())
                         tracker.write_live_status()
                     except Exception as error:
-                        print('Pipeline runtime status pending:', error)
+                        _report_pending('Pipeline runtime status pending:', error)
                 raise
         return execute
     return decorate
@@ -980,7 +993,7 @@ def observe_completed_experiment(config, experiment, saved):
             return
         tracker.transition(config, experiment, 'done')
     except Exception as error:
-        print('TAE completed-status observation pending:', error)
+        _report_pending('TAE completed-status observation pending:', error)
 
 
 def sync_completed_status(config):
@@ -989,7 +1002,7 @@ def sync_completed_status(config):
         if tracker is not None and tracker.pending:
             persist_status(tracker, config.backup_mgr)
     except Exception as error:
-        print('TAE completed-status publication pending:', error)
+        _report_pending('TAE completed-status publication pending:', error)
 
 
 def observe_model(runner, model):
@@ -1005,7 +1018,7 @@ def observe_model(runner, model):
         tracker.pending = True
         tracker.write_live_status()
     except Exception as error:
-        print('TAE model-status observation pending:', error)
+        _report_pending('TAE model-status observation pending:', error)
 
 
 def publish_pipeline_status(pipeline, document):
@@ -1030,6 +1043,9 @@ def publish_pipeline_status(pipeline, document):
 
 
 def persist_status(tracker, manager):
+    if getattr(tracker, 'local_only', False) is True:
+        tracker.flush()
+        return
     tracker.ensure_source()
     tracker.document.setdefault('collected', {}).update(copy.deepcopy(getattr(manager, 'workflow_upload_receipts', {})))
     path = tracker.write_live_status()
@@ -1067,7 +1083,7 @@ def tracked_experiment(function):
             tracker = _WORKFLOWS[pipeline]
             observe_result = tracker.transition(runner.configs, runner.id, 'running')
         except Exception as error:
-            print('TAE workflow publication pending:', error)
+            _report_pending('TAE workflow publication pending:', error)
         _OBSERVING.add(id(runner))
         try:
             result = function(runner, *args, **kwargs)
@@ -1076,11 +1092,12 @@ def tracked_experiment(function):
                 try:
                     tracker.transition(runner.configs, runner.id, 'resume')
                 except Exception as error:
-                    print('TAE workflow publication pending:', error)
+                    _report_pending('TAE workflow publication pending:', error)
             raise
         finally:
             _OBSERVING.discard(id(runner))
-        if tracker and observe_result:
+        remote_archive = getattr(runner.configs, 'remote_experiment_archive', False)
+        if remote_archive or (tracker and observe_result):
             try:
                 for name in runner.configs.models:
                     value = runner.results.get(name)
@@ -1091,20 +1108,24 @@ def tracked_experiment(function):
                             or value.get('seed') != runner.experiment_seed + runner.algorithm_configs[name]['seed_offset']):
                         raise RuntimeError('Model identity differs; not marking done')
             except Exception as error:
-                try:
-                    tracker.transition(runner.configs, runner.id, 'resume')
-                except Exception as status_error:
-                    print('TAE live-status update pending:', status_error)
-                print('TAE execution status incomplete:', error)
+                if tracker and observe_result:
+                    try:
+                        tracker.transition(runner.configs, runner.id, 'resume')
+                    except Exception as status_error:
+                        _report_pending('TAE live-status update pending:', status_error)
+                _report_pending('TAE execution status incomplete:', error)
                 return result
-            if getattr(runner.configs, 'remote_experiment_archive', False):
-                if not runner.save():
-                    raise RuntimeError('Unable to stage complete runner for remote handoff')
+            if remote_archive:
+                try:
+                    if not runner.save():
+                        _report_pending('Runner checkpoint staging pending; native execution completed')
+                except Exception as error:
+                    _report_pending('Runner checkpoint staging pending:', error)
                 return result
             try:
                 tracker.transition(runner.configs, runner.id, 'done')
             except Exception as error:
-                print('TAE live-status update pending:', error)
+                _report_pending('TAE live-status update pending:', error)
                 return result
             try:
                 saved = runner.save()
@@ -1125,6 +1146,6 @@ def tracked_experiment(function):
                 attack['experiments'][str(runner.id)]['drive'] = copy.deepcopy(recorded[filename])
                 persist_status(tracker, manager)
             except Exception as error:
-                print('TAE workflow publication pending:', error)
+                _report_pending('TAE workflow publication pending:', error)
         return result
     return execute

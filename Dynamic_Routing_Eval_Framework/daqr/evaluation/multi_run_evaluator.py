@@ -743,7 +743,7 @@ class MultiRunEvaluator:
 
             print(f"Total experiment time: {self.total_time:05.1f}s")
             print(f"Experiments completed for {self.configs.attack_type}")
-            return self.env_experiments[self.configs.attack_type]
+            return self.env_experiments.get(self.configs.attack_type, {})
 
         except Exception as e:
             print(f"❌ Multi-run failed: {e}")
@@ -1452,7 +1452,27 @@ class MultiRunEvaluator:
 
     def run_experiment(self, exp_no, offset=100, models=None, attack_category="Stochastic", attack_rate=0.25):
         self.update_configs(models=models, attack_rate=attack_rate)
+        archive = getattr(self, '_experiment_archive', None)
+        scope = getattr(archive, 'experiment_scope', None)
+        if scope is None:
+            return self._run_experiment(exp_no, offset, attack_category)
+        position = exp_no + 1
+        saved = self.env_experiments.setdefault(self.configs.attack_type, {})
+        frames = self.base_frames + exp_no * self.frame_step
+        if position not in saved:
+            with scope(position, frames) as decision:
+                if decision is True:
+                    return self._run_experiment(exp_no, offset, attack_category)
+                if decision is None:
+                    return None
+                saved[position] = decision
+        observe_completed_experiment(self.configs, position, saved[position])
+        capacity = self.base_frames if self.configs.base_capacity else frames
+        print(f"⏩ SKIPPING EXPERIMENT {position}: ALREADY COMPLETED AND STORED")
+        self.display_run_results(position, saved, capacity * self.configs.scale)
+        return saved[position]
 
+    def _run_experiment(self, exp_no, offset, attack_category):
         self.frames_count = self.base_frames + (exp_no * self.frame_step)
         self.capacity = self.base_frames if self.configs.base_capacity else self.frames_count
         exp_id = exp_no + 1
@@ -1540,6 +1560,8 @@ class MultiRunEvaluator:
 
     
     def run_threaded_experiment(self, exp_no, offset=100, models=None, attack_category="Stochastic", attack_rate=0.25, max_workers=2):
+        if getattr(getattr(self, '_experiment_archive', None), 'experiment_scope', None) is not None:
+            return self.run_experiment(exp_no, offset, models, attack_category, attack_rate)
         self.update_configs(models=models, attack_rate=attack_rate)
 
         self.frames_count = self.base_frames + (exp_no * self.frame_step)
@@ -1650,6 +1672,8 @@ class MultiRunEvaluator:
             models: List of algorithms to test
             max_workers: Number of parallel experiments
         """
+        if getattr(getattr(self, '_experiment_archive', None), 'experiment_scope', None) is not None:
+            return self.run_experiments(runs=runs, attack_type=attack_type, models=models)
         self.update_configs(runs=runs, models=models, attack_type=attack_type)
 
         print(f"\nSTARTING PARALLEL MULTI-RUN EXPERIMENTS: {self.configs.attack_type.upper()}")

@@ -5,6 +5,7 @@ from daqr.algorithms.predictive_bandits    import CEXP4, CEpochGreedy, CEpsilonG
 from daqr.algorithms.predictive_bandits    import Oracle, GNeuralUCB, EXPUCB, EXPNeuralUCB, LinUCB, CEXPNeuralUCB 
 from daqr.algorithms.predictive_bandits    import CPursuitNeuralUCB, CPursuit, iCPursuit, QuantumModel, NeuralUCB
 from daqr.algorithms.predictive_bandits    import UCB, RandomAlg, TS, LinTS, iCPursuitNeuralUCB, NeuralTS
+from daqr.algorithms.predictive_bandits    import iCEpochGreedyNeuralUCB
 from daqr.core.qubit_allocator             import *
 
 import networkx as nx
@@ -25,7 +26,7 @@ class ExperimentConfiguration:
     """
     Configuration holder for quantum experiments.
     """
-    def __init__(self, runs=1, physics_params={}, seed_offset=100, env_type="stochastic", attack_type="n/a", suffix=None, attack_intensity=1.0, attack_rate=0.25, models=None, scenarios=None, allocator=None, base_seed=12345, scale=2, base_capacity=True, overwrite=False, resume=True, use_last_backup=True, verbose=False, testbed_id=None, testbed_config={}, *, pipeline_storage=None, staging_dir=None, pipeline_id=None, drive_service=None):
+    def __init__(self, runs=1, physics_params={}, seed_offset=100, env_type="stochastic", attack_type="n/a", suffix=None, attack_intensity=1.0, attack_rate=0.25, models=None, scenarios=None, allocator=None, base_seed=12345, scale=2, base_capacity=True, overwrite=False, resume=True, use_last_backup=True, verbose=False, testbed_id=None, testbed_config={}, *, pipeline_storage=None, staging_dir=None, pipeline_id=None, drive_service=None, routing_fairness_mediator=None):
         
         self.allocator = allocator if allocator else QubitAllocator()  # Default to fixed
 
@@ -36,6 +37,7 @@ class ExperimentConfiguration:
         self.resumed = resume
         self.verbose = verbose
         self.base_model = None
+        self.routing_fairness_mediator = routing_fairness_mediator
         self._env_params = None
         self.environment = None
         self.overwrite = overwrite
@@ -203,54 +205,7 @@ class ExperimentConfiguration:
             'iCKernelUCB'      # <<< FIX: was written as 'iC' 'KernelUCB' (implicit concat)
         ]
 
-        self.algorithm_configs = {
-            'Quantum': {
-                'model_class': QuantumModel,     'seed_offset': seed_offset * 1, 'kwargs': {'mode': 'base'}, 'runner_type': 'step-wise'},
-            'Oracle': {
-                'model_class': Oracle,           'seed_offset': seed_offset * 2, 'kwargs': {'mode': 'base'}, 'runner_type': 'step-wise'},
-            'NeuralUCB': {
-                'model_class': NeuralUCB,        'seed_offset': seed_offset * 22,'kwargs': {'mode': 'neural', 'beta': 1.0, 'lamb': 1,
-                'hidden_size': 128, 'lr': 1e-4, 'reg': 0.000625},
-                'runner_type': 'batch'},
-            'GNeuralUCB': {
-                'model_class': GNeuralUCB,       'seed_offset': seed_offset * 3, 'kwargs': {'mode': 'neural', 'beta': 1.0}, 'runner_type': 'batch'},
-            'EXPUCB': {
-                'model_class': EXPUCB,           'seed_offset': seed_offset * 4, 'kwargs': {'mode': 'exp3', 'gamma_factor': 0.1, 'eta_factor': 0.005, 'beta':1.0},'runner_type': 'batch'},
-            'EXPNeuralUCB': {
-                'model_class': EXPNeuralUCB,     'seed_offset': seed_offset * 5, 'kwargs': {'mode': 'hybrid', 'gamma_factor': 0.01, 'eta_factor': 0.05, 'beta': 1.0},'runner_type': 'batch'},
-            'CPursuitNeuralUCB': {
-                'model_class': CPursuitNeuralUCB,'seed_offset': seed_offset * 6, 'kwargs': {'mode': 'neural', 'beta': 1.0}, 'runner_type': 'batch'},
-            'iCPursuitNeuralUCB': {
-                'model_class':iCPursuitNeuralUCB,'seed_offset': seed_offset * 7, 'kwargs': {'mode': 'neural', 'beta': 1.0, 'gamma_factor': 0.1,'eta_factor' : 0.005, 'obs': None}, 'runner_type': 'batch'},
-            'CEpsilonGreedy': {
-                'model_class': CEpsilonGreedy,   'seed_offset': seed_offset * 8, 'kwargs': {'mode': 'hybrid'}, 'runner_type':  'step-wise'},
-            'CEXP4': {
-                'model_class': CEXP4,            'seed_offset': seed_offset * 9, 'kwargs': {'mode': 'hybrid'}, 'runner_type':  'step-wise'},
-            'CPursuit': {
-                'model_class': CPursuit,         'seed_offset': seed_offset * 10,'kwargs': {'mode': 'hybrid'}, 'runner_type':  'step-wise'},
-            'CEpochGreedy': {
-                'model_class': CEpochGreedy,     'seed_offset': seed_offset * 11,'kwargs': {'mode': 'hybrid'}, 'runner_type': 'step-wise'},
-            'CThompsonSampling': {
-                'model_class': CThompsonSampling,'seed_offset': seed_offset * 12,'kwargs': {'mode': 'hybrid'}, 'runner_type': 'step-wise'},
-            'CKernelUCB': {
-                'model_class': CKernelUCB,       'seed_offset': seed_offset * 13,'kwargs': {'mode': 'hybrid'}, 'runner_type': 'step-wise'},
-            'iCEpsilonGreedy': {
-                'model_class': iCEpsilonGreedy,  'seed_offset': seed_offset * 14,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type':  'step-wise'},
-            'iCEXP4': {
-                'model_class': iCEXP4,           'seed_offset': seed_offset * 15,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type':  'step-wise'},
-            'iCPursuit': {
-                'model_class': iCPursuit,        'seed_offset': seed_offset * 16,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type':  'step-wise'},
-            'iCEpochGreedy': {
-                'model_class': iCEpochGreedy,    'seed_offset': seed_offset * 17,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type': 'step-wise'},
-            'iCThompsonSampling': {
-                'model_class':iCThompsonSampling,'seed_offset': seed_offset * 18,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type': 'step-wise'},
-            'iCKernelUCB': {
-                'model_class': iCKernelUCB,      'seed_offset': seed_offset * 19,'kwargs': {'mode': 'hybrid','eta': 1.0}, 'runner_type':  'step-wise'},
-            'LinUCB': {
-                'model_class': LinUCB,           'seed_offset': seed_offset * 20,'kwargs': {'mode': 'neural', 'K':4, 'd':2, 'beta': 1.0}, 'runner_type': 'step-wise'},
-            'CEXPNeuralUCB': {
-                'model_class': CEXPNeuralUCB,    'seed_offset': seed_offset * 21,'kwargs': {'mode': 'neural', 'beta': 1.0}, 'runner_type': 'batch'},
-        }
+        self.algorithm_configs = self.default_algorithm_configs(seed_offset)
 
         self.PAPER_CONFIGS = {
             2: {
@@ -1113,6 +1068,59 @@ class ExperimentConfiguration:
             raise ValueError("Environment not set. Please call set_environment() first.")
         return self.environ_mapping[environment_type.lower()]
     
+    @staticmethod
+    def default_algorithm_configs(seed_offset):
+        return {
+            'Quantum': {
+                'model_class': QuantumModel,     'seed_offset': seed_offset * 1, 'kwargs': {'mode': 'base'}, 'runner_type': 'step-wise'},
+            'Oracle': {
+                'model_class': Oracle,           'seed_offset': seed_offset * 2, 'kwargs': {'mode': 'base'}, 'runner_type': 'step-wise'},
+            'NeuralUCB': {
+                'model_class': NeuralUCB,        'seed_offset': seed_offset * 22,'kwargs': {'mode': 'neural', 'beta': 1.0, 'lamb': 1,
+                'hidden_size': 128, 'lr': 1e-4, 'reg': 0.000625},
+                'runner_type': 'batch'},
+            'GNeuralUCB': {
+                'model_class': GNeuralUCB,       'seed_offset': seed_offset * 3, 'kwargs': {'mode': 'neural', 'beta': 1.0}, 'runner_type': 'batch'},
+            'EXPUCB': {
+                'model_class': EXPUCB,           'seed_offset': seed_offset * 4, 'kwargs': {'mode': 'exp3', 'gamma_factor': 0.1, 'eta_factor': 0.005, 'beta':1.0},'runner_type': 'batch'},
+            'EXPNeuralUCB': {
+                'model_class': EXPNeuralUCB,     'seed_offset': seed_offset * 5, 'kwargs': {'mode': 'hybrid', 'gamma_factor': 0.01, 'eta_factor': 0.05, 'beta': 1.0},'runner_type': 'batch'},
+            'CPursuitNeuralUCB': {
+                'model_class': CPursuitNeuralUCB,'seed_offset': seed_offset * 6, 'kwargs': {'mode': 'neural', 'beta': 1.0}, 'runner_type': 'batch'},
+            'iCPursuitNeuralUCB': {
+                'model_class':iCPursuitNeuralUCB,'seed_offset': seed_offset * 7, 'kwargs': {'mode': 'neural', 'beta': 1.0, 'gamma_factor': 0.1,'eta_factor' : 0.005, 'obs': None}, 'runner_type': 'batch'},
+            'iCEpochGreedyNeuralUCB': {
+                'model_class': iCEpochGreedyNeuralUCB, 'seed_offset': seed_offset * 23, 'kwargs': {'mode': 'neural', 'beta': 1.0}, 'runner_type': 'batch'},
+            'CEpsilonGreedy': {
+                'model_class': CEpsilonGreedy,   'seed_offset': seed_offset * 8, 'kwargs': {'mode': 'hybrid'}, 'runner_type':  'step-wise'},
+            'CEXP4': {
+                'model_class': CEXP4,            'seed_offset': seed_offset * 9, 'kwargs': {'mode': 'hybrid'}, 'runner_type':  'step-wise'},
+            'CPursuit': {
+                'model_class': CPursuit,         'seed_offset': seed_offset * 10,'kwargs': {'mode': 'hybrid'}, 'runner_type':  'step-wise'},
+            'CEpochGreedy': {
+                'model_class': CEpochGreedy,     'seed_offset': seed_offset * 11,'kwargs': {'mode': 'hybrid'}, 'runner_type': 'step-wise'},
+            'CThompsonSampling': {
+                'model_class': CThompsonSampling,'seed_offset': seed_offset * 12,'kwargs': {'mode': 'hybrid'}, 'runner_type': 'step-wise'},
+            'CKernelUCB': {
+                'model_class': CKernelUCB,       'seed_offset': seed_offset * 13,'kwargs': {'mode': 'hybrid'}, 'runner_type': 'step-wise'},
+            'iCEpsilonGreedy': {
+                'model_class': iCEpsilonGreedy,  'seed_offset': seed_offset * 14,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type':  'step-wise'},
+            'iCEXP4': {
+                'model_class': iCEXP4,           'seed_offset': seed_offset * 15,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type':  'step-wise'},
+            'iCPursuit': {
+                'model_class': iCPursuit,        'seed_offset': seed_offset * 16,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type':  'step-wise'},
+            'iCEpochGreedy': {
+                'model_class': iCEpochGreedy,    'seed_offset': seed_offset * 17,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type': 'step-wise'},
+            'iCThompsonSampling': {
+                'model_class':iCThompsonSampling,'seed_offset': seed_offset * 18,'kwargs': {'mode': 'hybrid','n_experts': 4}, 'runner_type': 'step-wise'},
+            'iCKernelUCB': {
+                'model_class': iCKernelUCB,      'seed_offset': seed_offset * 19,'kwargs': {'mode': 'hybrid','eta': 1.0}, 'runner_type':  'step-wise'},
+            'LinUCB': {
+                'model_class': LinUCB,           'seed_offset': seed_offset * 20,'kwargs': {'mode': 'neural', 'K':4, 'd':2, 'beta': 1.0}, 'runner_type': 'step-wise'},
+            'CEXPNeuralUCB': {
+                'model_class': CEXPNeuralUCB,    'seed_offset': seed_offset * 21,'kwargs': {'mode': 'neural', 'beta': 1.0}, 'runner_type': 'batch'},
+        }
+
     def get_models_configs(self, model_names = None):
         """Retrieve configurations for specified models or all models if none specified"""
         if model_names is None:

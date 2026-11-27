@@ -7,6 +7,7 @@ from daqr.algorithms.neural_bandits import EXPNeuralUCB as NativeEXPNeuralUCB
 from daqr.algorithms.neural_bandits import GNeuralUCB as NativeGNeuralUCB
 from daqr.algorithms.predictive_bandits import CPursuitNeuralUCB as NativeCPursuitNeuralUCB
 from daqr.algorithms.predictive_bandits import iCPursuitNeuralUCB as NativeiCPursuitNeuralUCB
+from daqr.algorithms.predictive_bandits import iCEpochGreedyNeuralUCB as NativeiCEpochGreedyNeuralUCB
 from daqr.config.experiment_config import ExperimentConfiguration
 from daqr.core.network_environment import AdversarialQuantumEnvironment as NativeAdversarialEnvironment
 from daqr.core.network_environment import QuantumEnvironment
@@ -84,6 +85,10 @@ class CPursuitNeuralUCB(CausalBatch, NativeCPursuitNeuralUCB):
     pass
 
 
+class iCEpochGreedyNeuralUCB(CausalBatch, NativeiCEpochGreedyNeuralUCB):
+    pass
+
+
 class iCPursuitNeuralUCB(CausalBatch, NativeiCPursuitNeuralUCB):
     def run(self, attack_list, verbose=False):
         try:
@@ -124,6 +129,13 @@ class CausalExperimentConfiguration(ExperimentConfiguration):
         parameters["attack"] = self.attack_strategy
         self.environment = AdversarialQuantumEnvironment(**parameters)
 
+    @staticmethod
+    def causal_algorithm_configs(algorithm_configs):
+        for model in (Oracle, GNeuralUCB, EXPNeuralUCB, CPursuitNeuralUCB, iCPursuitNeuralUCB,
+                      iCEpochGreedyNeuralUCB):
+            if model.__name__ in algorithm_configs:
+                algorithm_configs[model.__name__]["model_class"] = model
+        return algorithm_configs
+
     def bind_causal_models(self):
-        for model in (Oracle, GNeuralUCB, EXPNeuralUCB, CPursuitNeuralUCB, iCPursuitNeuralUCB):
-            self.algorithm_configs[model.__name__]["model_class"] = model
+        self.causal_algorithm_configs(self.algorithm_configs)

@@ -6,11 +6,61 @@ import os
 from pathlib import PurePosixPath
 import re
 import subprocess
+import time
+from urllib.error import HTTPError
 
 from .pipeline_storage import validate_storage
 
 INDEX_NAME = 'backup_index.json'
 REPOSITORY = 'pzg8794/quantum-pipelines'
+
+
+class GitHubUnavailable(RuntimeError):
+    pass
+
+
+class GitHubRateLimited(GitHubUnavailable):
+    def __init__(self, delay, *, primary=False):
+        super().__init__('GitHub API quota exhausted')
+        self.delay, self.primary = delay, primary
+
+
+def github_rate_limit(status, headers, body=b''):
+    if status not in (403, 429):
+        return None
+    headers = {key.lower(): str(value).strip() for key, value in (headers or {}).items()}
+    primary = headers.get('x-ratelimit-remaining') == '0'
+    retry_after = headers.get('retry-after', '')
+    reset = headers.get('x-ratelimit-reset', '')
+    if primary or status == 429 or retry_after.isdecimal() or b'secondary rate limit' in body.lower():
+        delay = max(1, int(reset) - time.time() + 2) if primary and reset.isdecimal() else 0
+        delay = max(delay, int(retry_after) + 1 if retry_after.isdecimal() else 0)
+        return GitHubRateLimited(delay or 60, primary=primary and reset.isdecimal())
+    return None
+
+
+def wait_for_github(operation, *args, **kwargs):
+    secondary_attempts = 0
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except (GitHubRateLimited, HTTPError) as error:
+            limit = error
+            if isinstance(error, HTTPError):
+                limit = github_rate_limit(error.code, error.headers)
+                if limit is None:
+                    raise
+                error.close()
+            if not limit.primary:
+                if secondary_attempts == 3:
+                    raise
+                secondary_attempts += 1
+            delay = limit.delay if limit.primary else max(limit.delay, 60 * 2 ** (secondary_attempts - 1))
+            try:
+                print(f'GitHub quota reached; retrying in {delay:.0f}s with staging intact.', flush=True)
+            except Exception:
+                pass
+            time.sleep(delay)
 
 
 def blob_sha(content):
@@ -85,7 +135,7 @@ class GitHubBackupIndexStore:
 
     def api(self, endpoint, payload=None, method=None):
         command = ['gh', 'api', 'repos/' + self.repository + '/' + endpoint,
-                   '--header', 'Accept: application/vnd.github+json']
+                   '--include', '--header', 'Accept: application/vnd.github+json']
         if payload is not None:
             command += ['--method', method or 'POST', '--input', '-']
         environment = dict(os.environ)
@@ -94,10 +144,26 @@ class GitHubBackupIndexStore:
         environment.update(NO_COLOR='1', CLICOLOR='0', TERM='dumb', GH_PAGER='cat')
         result = subprocess.run(command, input=None if payload is None else json.dumps(payload).encode(),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=60, env=environment)
+        content = result.stdout
+        if content.startswith(b'HTTP/'):
+            header, separator, body = content.partition(b'\r\n\r\n')
+            if not separator:
+                header, separator, body = content.partition(b'\n\n')
+            status_line, *header_lines = header.decode('iso-8859-1').splitlines()
+            status_fields = status_line.split()
+            if separator and result.returncode and len(status_fields) > 1 and status_fields[1].isdecimal():
+                headers = dict(line.split(':', 1) for line in header_lines if ':' in line)
+                limit = github_rate_limit(int(status_fields[1]), headers, body)
+                if limit is not None:
+                    raise limit
+                if 500 <= int(status_fields[1]) < 600:
+                    raise GitHubUnavailable('GitHub status transport unavailable')
+            if separator:
+                content = body
         if result.returncode:
             raise RuntimeError('GitHub backup-index request failed; no forced reference update attempted')
         try:
-            document = json.loads(result.stdout)
+            document = json.loads(content)
         except (ValueError, TypeError, UnicodeError) as error:
             raise RuntimeError('GitHub backup-index response was not machine-readable JSON; publication is pending') from error
         if not isinstance(document, dict):

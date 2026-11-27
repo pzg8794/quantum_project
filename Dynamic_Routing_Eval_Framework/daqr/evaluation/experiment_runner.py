@@ -13,6 +13,8 @@ except Exception:
         return iterable
 import  re
 import  pickle
+import math
+import random
 try:
     import torch
 except Exception:
@@ -38,6 +40,61 @@ class QuantumExperimentRunner:
     across various scenarios and models.
     """
     
+    @classmethod
+    def complete_saved_models(cls, checkpoint, model_configs, backup_manager, *, base_model='Oracle',
+                              retry_zero_reward=False):
+        """Run only absent configured models on a restored experiment."""
+        if not checkpoint['is_complete']:
+            raise ValueError('A completed native checkpoint is required')
+        saved_results = checkpoint['results']
+        missing = [name for name in model_configs if name not in saved_results]
+        if not missing:
+            return {}
+        if base_model not in saved_results or checkpoint.get('environment') is None:
+            raise ValueError('The saved environment and baseline result are required')
+        if backup_manager.mode != 'local' or backup_manager.remote_available:
+            raise ValueError('Model completion requires isolated local staging')
+
+        runner = cls.__new__(cls)
+        runner.__dict__.update(checkpoint)
+        runner.results = copy.deepcopy(saved_results)
+        runner.environment = copy.deepcopy(checkpoint['environment'])
+        runner.configs = copy.copy(checkpoint['configs'])
+        runner.configs.environment = runner.environment
+        runner.configs.backup_mgr = backup_manager
+        runner.configs.backup_registry = backup_manager.backup_registry
+        runner.configs.dir = backup_manager.dir
+        runner.configs.pipeline_storage = None
+        runner.configs.retry_zero_reward = retry_zero_reward
+        runner.configs.resume_scope = 'all'
+        runner.configs.resume = runner.configs.use_last_backup = True
+        runner.configs.overwrite = False
+        runner.algorithm_configs = {**checkpoint['algorithm_configs'],
+                                    **copy.deepcopy({name: model_configs[name] for name in missing})}
+        runner.configs.algorithm_configs = runner.algorithm_configs
+        runner.configs.models = list(dict.fromkeys([*saved_results, *model_configs]))
+        runner._experiment_archive = None
+        additions = {}
+        for name in missing:
+            random_state = random.getstate()
+            try:
+                random.seed(runner.experiment_seed + model_configs[name]['seed_offset'])
+                result, model = runner.run_algorithm(name, base_model=base_model)
+            finally:
+                random.setstate(random_state)
+            if (model is None or result.get('error') or result.get('algorithm') != name
+                    or result.get('frames_count') != checkpoint['frames_count']
+                    or not math.isfinite(float(result['final_reward']))
+                    or (retry_zero_reward and cls.zero_reported_reward(result['final_reward']))):
+                raise ValueError(f'Missing model did not complete: {name}')
+            for field in ('path_action_list', 'reward_list', 'regret_list'):
+                values = result['model_results'].get(field)
+                if values is None or len(values) != checkpoint['frames_count']:
+                    raise ValueError(f'Incomplete frame history for {name}: {field}')
+            additions[name] = result
+            runner.results[name] = result
+        return additions
+
     def __init__(self, id=0, config=None, frames_count=4000, base_seed=12345,
              attack_type=None, attack_intensity=None, enable_progress=False, use_locks=False, 
              capacity=None, max_workers=None):
@@ -480,6 +537,10 @@ class QuantumExperimentRunner:
         return float(total_reward)
 
     
+    @staticmethod
+    def zero_reported_reward(reward):
+        return reward <= 0 or f'{reward:.2f}' == '0.00'
+
     def run_algorithm(self, alg_name: str, enable_progress=False, base_model="Oracle"):
         """
         Run a single algorithm assuming the environment has already been built
@@ -531,7 +592,13 @@ class QuantumExperimentRunner:
             try:
                 retry_count = 0
                 max_retries = 3  # Prevent infinite loops
-                while total_reward <= 0.0 and retry_count < max_retries:
+                retry_zero_reward = getattr(self.configs, 'retry_zero_reward', False)
+                reward_retries = 0
+                def insufficient_reward(reward):
+                    return self.zero_reported_reward(reward) if retry_zero_reward else reward <= 0
+
+                while insufficient_reward(total_reward) and (
+                        attempts < max_retries if retry_zero_reward else retry_count < max_retries):
                     retry_count += 1
                     # model_kwargs['verbose'] = enable_progress
                     self.configs.verbose = enable_progress
@@ -581,7 +648,10 @@ class QuantumExperimentRunner:
                             'model_results': model.get_results(),
                             'retries': attempts
                         }
-                        if retry_count >= max_retries and total_reward <= 0.0:
+                        if retry_zero_reward:
+                            results['zero_reward_retries'] = reward_retries
+                            reward_retries += int(insufficient_reward(total_reward))
+                        if not retry_zero_reward and retry_count >= max_retries and total_reward <= 0.0:
                             print(f"\t⚠️ {alg_name}: Max retries ({max_retries}) reached. Proceeding with total_reward={total_reward}")
                             break
                         if model.resumed: break
@@ -964,6 +1034,12 @@ class QuantumExperimentRunner:
         return {'results': self.results, 'winner': self.winner}
 
 
+    @staticmethod
+    def calculate_experiment_winner(results, base_model='Oracle'):
+        return max((name for name in results if name != base_model),
+                   key=lambda name: float(results[name].get('final_reward', 0.0) or 0.0),
+                   default=None)
+
     @tracked_experiment
     def run_experiment_parallel(self, frames_count=None, models=None, base_model='Oracle', attack_type=None, qubit_cap=None, max_workers=None, *, timeout=86400):
         """Run models in isolated processes; only this parent saves aggregate runners."""
@@ -977,9 +1053,9 @@ class QuantumExperimentRunner:
         # Obsolete ThreadPoolExecutor path shared RNG/configuration and partial runner saves.
         # Processes keep original model methods; save/resume requests are serialized by the parent.
         run_models(self, models, base_model, max_workers, timeout)
-        non_oracle = [name for name in self.results if name != base_model]
-        if non_oracle:
-            self.winner = max(non_oracle, key=lambda name: float(self.results[name].get('final_reward', 0.0) or 0.0))
+        winner = self.calculate_experiment_winner(self.results, base_model)
+        if winner is not None:
+            self.winner = winner
         self.display_experiment_conditions()
         scaled_capacity = int(self.capacity * self.configs.scale)
         winner_name = self.winner if self.winner else 'NA'

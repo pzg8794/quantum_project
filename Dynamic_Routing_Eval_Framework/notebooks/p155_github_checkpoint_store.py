@@ -3,8 +3,32 @@ import hashlib
 import json
 import re
 import subprocess
+from http.client import IncompleteRead, RemoteDisconnected
+from time import sleep
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+
+from daqr.config.pipeline_backup_index import wait_for_github
+
+
+def _read_response(request, timeout, decode):
+    transport_errors = (ConnectionError, TimeoutError, IncompleteRead, RemoteDisconnected)
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                return decode(response)
+        except HTTPError as error:
+            if error.code not in (500, 502, 503, 504) or attempt == 2:
+                raise
+            error.close()
+        except URLError as error:
+            if not isinstance(error.reason, transport_errors) or attempt == 2:
+                raise
+        except transport_errors:
+            if attempt == 2:
+                raise
+        sleep(2 ** attempt)
 
 
 class GitHubCheckpointStore:
@@ -15,8 +39,9 @@ class GitHubCheckpointStore:
     def __getstate__(self):
         raise TypeError('Authenticated checkpoint clients must not be serialized')
 
-    def __init__(self, repository):
+    def __init__(self, repository, *, wait_for_quota=False):
         self.repository = repository
+        self.wait_for_quota = wait_for_quota
         self._token = subprocess.check_output(['gh', 'auth', 'token'], text=True, timeout=15).strip()
         if not self._api('')['private']:
             raise ValueError('Checkpoint repository must be private')
@@ -29,10 +54,20 @@ class GitHubCheckpointStore:
             headers={'Authorization': 'Bearer ' + self._token,
                      'Accept': 'application/vnd.github+json',
                      'Content-Type': 'application/json'})
-        with urlopen(request, timeout=60) as response:
-            if response.status == 204:
-                return None
-            return json.load(response)
+        def decode(response):
+            return None if response.status == 204 else json.load(response)
+
+        def fetch():
+            if request.get_method() == 'GET':
+                return _read_response(request, 60, decode)
+            with urlopen(request, timeout=60) as response:
+                return decode(response)
+        return self._with_quota_wait(fetch)
+
+    def _with_quota_wait(self, operation, *args):
+        if getattr(self, 'wait_for_quota', False):
+            return wait_for_github(operation, *args)
+        return operation(*args)
 
     def branch_commit(self, cohort, *, create=False):
         if cohort not in self.cohorts:
@@ -52,8 +87,7 @@ class GitHubCheckpointStore:
                + quote(path) + '?ref=' + quote(commit))
         request = Request(url, headers={'Authorization': 'Bearer ' + self._token,
                                         'Accept': 'application/vnd.github.raw+json'})
-        with urlopen(request, timeout=90) as response:
-            data = response.read(length + 1)
+        data = self._with_quota_wait(_read_response, request, 90, lambda response: response.read(length + 1))
         if len(data) != length or hashlib.sha256(data).hexdigest() != sha256:
             raise ValueError('Checkpoint content differs: ' + path)
         return data

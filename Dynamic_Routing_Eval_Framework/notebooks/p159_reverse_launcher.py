@@ -97,7 +97,7 @@ def model_result(snapshot, key, model, state_sha, body):
 def publish_model_batch(store, snapshot, additions, *, reconstructed=None):
     from cohort_run_publication import RunCohort
 
-    if not additions:
+    if not additions and not reconstructed:
         return snapshot
     run = store.open_run(**snapshot.identity)
     if run.prior != snapshot.prior:
@@ -130,8 +130,11 @@ def publish_model_batch(store, snapshot, additions, *, reconstructed=None):
     for key, body in (reconstructed or {}).items():
         if published.read(key, 'state') != body:
             raise ValueError('Published reconstructed runner differs from staging')
-    for key, name, state_sha, _body in additions:
-        model_result(published, key, name, state_sha, published.read_model_addition(key, name))
+    for key, name, state_sha, body in additions:
+        observed = published.read_model_addition(key, name)
+        if observed != body:
+            raise ValueError(f'{key}/{name}: published result differs from staging')
+        model_result(published, key, name, state_sha, observed)
     return published
 
 

@@ -1,9 +1,30 @@
 import base64
+import gzip
 import hashlib
+from http.client import HTTPException, IncompleteRead
 import json
 import re
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request
+from zlib import error as CompressionError
 
-from p155_github_checkpoint_store import GitHubCheckpointStore
+from daqr.config.github_metadata import read_raw_metadata
+from p155_github_checkpoint_store import GitHubCheckpointStore, _read_response
+
+
+def read_exact_blob(response, size):
+    if response.headers.get('Content-Encoding') == 'gzip':
+        try:
+            with gzip.GzipFile(fileobj=response) as compressed:
+                data = compressed.read(size + 1)
+        except (EOFError, gzip.BadGzipFile, CompressionError) as error:
+            raise IncompleteRead(b'') from error
+    else:
+        data = response.read(size + 1)
+    if len(data) < size:
+        raise IncompleteRead(data, size - len(data))
+    return data
 
 
 class CohortVersions(GitHubCheckpointStore):
@@ -37,8 +58,63 @@ class CohortVersions(GitHubCheckpointStore):
         return PipelineCohort(self, pipeline_key, execution_id, head, tree, index, experiments)
 
     def _read_index(self, path, commit):
+        if path == 'run.json' and re.fullmatch(r'[a-f0-9]{40}', commit):
+            return self._read_run_manifest(commit)
         result = self._api(f'/contents/{path}?ref={commit}')
         return json.loads(base64.b64decode(result['content']))
+
+    def _read_run_manifest(self, commit):
+        revision = self._api('/git/commits/' + commit)
+        if revision['sha'] != commit:
+            raise ValueError('Run manifest commit differs from its pin')
+        tree_id = revision['tree']['sha']
+        tree = self._api('/git/trees/' + tree_id)
+        if tree['sha'] != tree_id or tree.get('truncated'):
+            raise ValueError('Incomplete Git tree for the pinned run manifest')
+        entries = [entry for entry in tree['tree'] if entry['path'] == 'run.json' and entry['type'] == 'blob']
+        if len(entries) != 1:
+            raise ValueError('Expected one run.json in the pinned Git tree')
+        blob = entries[0]
+        digest, size = blob['sha'], blob['size']
+        if not re.fullmatch(r'[a-f0-9]{40}', digest) or type(size) is not int or size <= 0:
+            raise ValueError('Invalid Git blob reference for the pinned run manifest')
+        if getattr(self, 'quota_metadata_fallback', False):
+            try:
+                data = read_raw_metadata(self.repository, commit, 'run.json', size, digest, token=self._token)
+            except (OSError, HTTPException):
+                pass
+            else:
+                return json.loads(data)
+        request = Request('https://api.github.com/repos/' + self.repository + '/git/blobs/' + digest,
+                          headers={'Authorization': 'Bearer ' + self._token,
+                                   'Accept': 'application/vnd.github.raw+json',
+                                   'Accept-Encoding': 'gzip'})
+
+        def decode(response):
+            data = read_exact_blob(response, size)
+            header = f'blob {size}\0'.encode()
+            if len(data) != size or hashlib.sha1(header + data).hexdigest() != digest:
+                raise ValueError('Pinned run manifest bytes do not match the Git blob')
+            return json.loads(data)
+
+        return self._with_quota_wait(_read_response, request, 45, decode)
+
+    def read(self, commit, path, length, sha256):
+        if not path.startswith('experiments/') or not re.fullmatch(r'[a-f0-9]{40}', commit):
+            return super().read(commit, path, length, sha256)
+        request = Request(f'https://raw.githubusercontent.com/{self.repository}/{commit}/{quote(path)}',
+                          headers={'Accept-Encoding': 'gzip'})
+        request.add_unredirected_header('Authorization', 'Bearer ' + self._token)
+        try:
+            data = _read_response(request, 45, lambda response: read_exact_blob(response, length))
+        except HTTPError as error:
+            if error.code not in (403, 404):
+                raise
+            error.close()
+            return super().read(commit, path, length, sha256)
+        if len(data) != length or hashlib.sha256(data).hexdigest() != sha256:
+            raise ValueError('Checkpoint content differs: ' + path)
+        return data
 
     def _commit(self, parent, tree, files, message):
         entries = []

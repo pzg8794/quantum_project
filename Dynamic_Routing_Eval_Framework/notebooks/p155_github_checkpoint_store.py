@@ -1,7 +1,9 @@
 import base64
+import errno
 import hashlib
 import json
 import re
+import socket
 import subprocess
 from http.client import IncompleteRead, RemoteDisconnected
 from time import sleep
@@ -9,25 +11,33 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from daqr.config.github_metadata import primary_quota_exhausted, read_github_metadata
 from daqr.config.pipeline_backup_index import wait_for_github
 
 
+def retryable_github_error(error):
+    if isinstance(error, HTTPError):
+        return error.code in (500, 502, 503, 504)
+    if isinstance(error, URLError):
+        error = error.reason
+    if isinstance(error, socket.gaierror):
+        return error.errno in (socket.EAI_AGAIN, socket.EAI_NONAME,
+                               getattr(socket, 'EAI_NODATA', socket.EAI_NONAME))
+    return (isinstance(error, (ConnectionError, TimeoutError, IncompleteRead, RemoteDisconnected))
+            or isinstance(error, OSError) and error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH,
+                                                               errno.ENETDOWN, errno.ETIMEDOUT))
+
+
 def _read_response(request, timeout, decode):
-    transport_errors = (ConnectionError, TimeoutError, IncompleteRead, RemoteDisconnected)
     for attempt in range(3):
         try:
             with urlopen(request, timeout=timeout) as response:
                 return decode(response)
-        except HTTPError as error:
-            if error.code not in (500, 502, 503, 504) or attempt == 2:
+        except (OSError, IncompleteRead) as error:
+            if not retryable_github_error(error) or attempt == 2:
                 raise
-            error.close()
-        except URLError as error:
-            if not isinstance(error.reason, transport_errors) or attempt == 2:
-                raise
-        except transport_errors:
-            if attempt == 2:
-                raise
+            if isinstance(error, HTTPError):
+                error.close()
         sleep(2 ** attempt)
 
 
@@ -39,9 +49,10 @@ class GitHubCheckpointStore:
     def __getstate__(self):
         raise TypeError('Authenticated checkpoint clients must not be serialized')
 
-    def __init__(self, repository, *, wait_for_quota=False):
+    def __init__(self, repository, *, wait_for_quota=False, quota_metadata_fallback=False):
         self.repository = repository
         self.wait_for_quota = wait_for_quota
+        self.quota_metadata_fallback = quota_metadata_fallback
         self._token = subprocess.check_output(['gh', 'auth', 'token'], text=True, timeout=15).strip()
         if not self._api('')['private']:
             raise ValueError('Checkpoint repository must be private')
@@ -59,7 +70,19 @@ class GitHubCheckpointStore:
 
         def fetch():
             if request.get_method() == 'GET':
-                return _read_response(request, 60, decode)
+                try:
+                    return _read_response(request, 60, decode)
+                except HTTPError as error:
+                    if (getattr(self, 'quota_metadata_fallback', False) and payload is None
+                            and primary_quota_exhausted(error.code, error.headers)):
+                        try:
+                            if not hasattr(self, '_quota_metadata_context'):
+                                self._quota_metadata_context = {}
+                            return read_github_metadata(self.repository, path, token=self._token,
+                                                        context=self._quota_metadata_context)
+                        except Exception:
+                            pass
+                    raise
             with urlopen(request, timeout=60) as response:
                 return decode(response)
         return self._with_quota_wait(fetch)

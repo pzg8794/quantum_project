@@ -102,8 +102,10 @@ def publish_registered_workflow(tracker, display_name, version, snapshots, *, pr
 
 
 class SharedCohortStore(CohortVersions):
-    def __init__(self, repository=GitHubCheckpointStore.shared_repository, *, wait_for_quota=False):
-        GitHubCheckpointStore.__init__(self, repository, wait_for_quota=wait_for_quota)
+    def __init__(self, repository=GitHubCheckpointStore.shared_repository, *, wait_for_quota=False,
+                 quota_metadata_fallback=False):
+        GitHubCheckpointStore.__init__(self, repository, wait_for_quota=wait_for_quota,
+                                      quota_metadata_fallback=quota_metadata_fallback)
 
     def prepare_launch(self, pipeline, execution, cohorts):
         cohorts = tuple(cohorts)
@@ -318,20 +320,22 @@ class RunCohort:
 
     def save_model_additions(self, additions, *, reconstructed=None):
         experiments, files, references = dict(self.experiments), {}, []
+        for key, body in (reconstructed or {}).items():
+            if not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[1-9][0-9]*', key):
+                raise ValueError('Invalid reconstructed experiment identity')
+            record = experiments[key]
+            reference = self.reconstructed_state(key, record['recoveredState'], body)
+            if 'state' not in record:
+                experiments[key] = {**record, 'state': reference}
+                files[reference['path']] = body
+                references.append(reference)
+            elif record['state'] != reference:
+                raise ValueError(f'Refusing to replace a pinned runner: {key}')
         for key, model, state_sha, data in additions:
             if (not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[1-9][0-9]*', key)
                     or not re.fullmatch(r'[A-Za-z0-9_-]+', model)):
                 raise ValueError('Invalid experiment or model identity')
             record = experiments[key]
-            if reconstructed and key in reconstructed:
-                body = reconstructed[key]
-                reference = self.reconstructed_state(key, record['recoveredState'], body)
-                if 'state' not in record:
-                    record = {**record, 'state': reference}
-                    files[reference['path']] = body
-                    references.append(reference)
-                elif record['state'] != reference:
-                    raise ValueError(f'Refusing to replace a pinned runner: {key}')
             if record.get('state', {}).get('sha256') != state_sha:
                 raise ValueError(f'Original runner changed: {key}')
             path = f'experiments/{key}/model-results/{model}.pkl.gz'
@@ -439,10 +443,14 @@ class RunCohort:
             return True
 
         retries = self.store.update_index(edit, before_push=before_push)
-        if self.store.pipeline_cohorts(pipeline, execution)[cohort] != reference:
-            raise ValueError('Published cohort version failed readback')
-        self.prior = reference
-        return retries
+        for attempt in range(4):
+            observed = self.store.pipeline_cohorts(pipeline, execution).get(cohort)
+            if observed == reference:
+                self.prior = reference
+                return retries
+            if observed != self.prior or attempt == 3:
+                raise ValueError('Published cohort version failed readback')
+            time.sleep(2 ** attempt)
 
 
 class _RunCheckpointSearch(CohortCheckpointSearch):

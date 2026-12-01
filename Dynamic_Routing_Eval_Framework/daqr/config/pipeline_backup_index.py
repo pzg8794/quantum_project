@@ -9,6 +9,7 @@ import subprocess
 import time
 from urllib.error import HTTPError
 
+from .github_metadata import primary_quota_exhausted, read_github_metadata
 from .pipeline_storage import validate_storage
 
 INDEX_NAME = 'backup_index.json'
@@ -142,8 +143,11 @@ class GitHubBackupIndexStore:
         for name in ('GH_FORCE_TTY', 'CLICOLOR_FORCE', 'FORCE_COLOR'):
             environment.pop(name, None)
         environment.update(NO_COLOR='1', CLICOLOR='0', TERM='dumb', GH_PAGER='cat')
-        result = subprocess.run(command, input=None if payload is None else json.dumps(payload).encode(),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=60, env=environment)
+        try:
+            result = subprocess.run(command, input=None if payload is None else json.dumps(payload).encode(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=60, env=environment)
+        except subprocess.TimeoutExpired as error:
+            raise GitHubUnavailable('GitHub backup publication timed out; native staging retained') from error
         content = result.stdout
         if content.startswith(b'HTTP/'):
             header, separator, body = content.partition(b'\r\n\r\n')
@@ -155,12 +159,29 @@ class GitHubBackupIndexStore:
                 headers = dict(line.split(':', 1) for line in header_lines if ':' in line)
                 limit = github_rate_limit(int(status_fields[1]), headers, body)
                 if limit is not None:
+                    if (getattr(self, 'quota_metadata_fallback', False) and payload is None
+                            and method in (None, 'GET')
+                            and primary_quota_exhausted(int(status_fields[1]), headers)):
+                        try:
+                            if not hasattr(self, '_quota_metadata_context'):
+                                self._quota_metadata_context = {}
+                            return read_github_metadata(self.repository, endpoint, context=self._quota_metadata_context)
+                        except Exception:
+                            pass
                     raise limit
+                if int(status_fields[1]) in (401, 403):
+                    raise GitHubUnavailable('GitHub backup authorization unavailable; native staging retained')
                 if 500 <= int(status_fields[1]) < 600:
                     raise GitHubUnavailable('GitHub status transport unavailable')
             if separator:
                 content = body
         if result.returncode:
+            message = result.stderr.lower()
+            if any(marker in message for marker in (b'could not resolve host', b'no such host',
+                    b'temporary failure in name resolution', b'no address associated with hostname',
+                    b'network is unreachable', b'connection reset', b'connection refused',
+                    b'connection timed out', b'tls handshake timeout', b'error connecting to api.github.com')):
+                raise GitHubUnavailable('GitHub backup transport unavailable; native staging retained')
             raise RuntimeError('GitHub backup-index request failed; no forced reference update attempted')
         try:
             document = json.loads(content)

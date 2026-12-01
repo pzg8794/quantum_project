@@ -183,7 +183,7 @@ class NativeArtifactArchive:
         path.unlink()
         return proof
 
-    def publish(self, archive, manifest, output):
+    def publish_drive(self, archive, manifest, output):
         if (manifest.get('pipeline') != 'Pipeline_' + self.storage['pipelineId']
                 or manifest.get('execution') != self.execution
                 or not re.fullmatch(r'C[123]-(Default|Dynamic|Random|ThompsonSampling)-Tb?-s(1|1_5|2)-10', manifest['set'])):
@@ -204,6 +204,12 @@ class NativeArtifactArchive:
                        snapshotSha256=manifest['snapshotSha256'], archive=archive_ref, manifest=manifest_ref,
                        driveVerified=True, sourceBytes=sum(entry['bytes'] for entry in manifest['files'].values()))
         Path(output).write_text(json.dumps(receipt, sort_keys=True))
+        return receipt
+
+    def publish(self, archive, manifest, output):
+        receipt = self.publish_drive(archive, manifest, output)
+        relative = '/'.join(('quantum_data_lake', 'retained_artifacts', self.execution,
+                             receipt['set'], receipt['archive']['content_sha256']))
         try:
             receipt['git'] = self.publish_git(relative, receipt)
         except Exception as error:
@@ -223,8 +229,10 @@ class NativeArtifactArchive:
             pending.replace(output)
 
         def publish_drive():
-            receipt = self.publish(archive, manifest, output)
-            if receipt.get('gitPending') and not scheduler.submit('git', key, publish_git, retryable_publication_error):
+            receipt = self.publish_drive(archive, manifest, output)
+            receipt['gitPending'] = 'queued'
+            Path(output).write_text(json.dumps(receipt, sort_keys=True))
+            if not scheduler.submit('git', key, publish_git, retryable_publication_error):
                 raise RuntimeError('Verified Drive receipt retained; Git publication queue pending')
 
         if not scheduler.submit('drive', key, publish_drive, retryable_publication_error):

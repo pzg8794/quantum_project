@@ -1,14 +1,16 @@
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
 from daqr.config.native_artifact_archive import NativeArtifactArchive, verify_native_archive
-from daqr.config.pipeline_backup_index import GitHubRateLimited
+from daqr.config.pipeline_backup_index import GitHubBackupIndexStore, GitHubRateLimited, GitHubUnavailable
 
 
 class NativeArchiveTests(unittest.TestCase):
@@ -54,7 +56,8 @@ class NativeArchiveTests(unittest.TestCase):
         storage = dict(pipelineId='172', driveId='assigned-drive')
         publisher = NativeArtifactArchive(Mock(), storage, 'registered-execution', store=Mock())
         publisher.folder = Mock(return_value='assigned-parent')
-        publisher.upload = Mock(side_effect=[dict(provider_id='archive'), dict(provider_id='manifest')])
+        publisher.upload = Mock(side_effect=[dict(provider_id='archive', content_sha256='archive-digest'),
+                                            dict(provider_id='manifest')])
         publisher.publish_git = Mock(side_effect=ConnectionError('Git unavailable'))
         manifest = dict(pipeline='Pipeline_172', execution='registered-execution',
                         set='C2-Default-T-s1-10', root='/native', snapshotSha256='snapshot',
@@ -121,7 +124,7 @@ class NativeArchiveTests(unittest.TestCase):
                 raise GitHubRateLimited(.03)
             return {**saved, 'gitPending': None, 'git': {'commit': 'verified'}}
 
-        publisher.publish = Mock(side_effect=drive)
+        publisher.publish_drive = Mock(side_effect=drive)
         publisher.retry_git = Mock(side_effect=git)
         scheduler = PublicationRetryScheduler(min_delay=.01, max_delay=.02)
         try:
@@ -135,6 +138,67 @@ class NativeArchiveTests(unittest.TestCase):
             self.assertFalse(output.with_suffix('.pending.json').exists())
         finally:
             scheduler.close(drain=False, timeout=2)
+
+    def test_blocked_git_does_not_hold_up_the_next_drive_upload(self):
+        from daqr.config.publication_retry import PublicationRetryScheduler
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = directory / 'native.tar.gz'
+        archive.write_bytes(b'closed native artifact')
+        publisher = NativeArtifactArchive(Mock(), dict(pipelineId='172', driveId='assigned-drive'),
+                                          'registered-execution', store=Mock())
+        started_git, release_git, second_drive = Event(), Event(), Event()
+
+        def drive(_archive, manifest, output):
+            receipt = dict(driveVerified=True, set=manifest['set'])
+            Path(output).write_text(json.dumps(receipt))
+            if manifest['set'] == 'second':
+                second_drive.set()
+            return receipt
+
+        def git(receipt):
+            started_git.set()
+            self.assertTrue(release_git.wait(2))
+            return {**receipt, 'gitPending': None}
+
+        publisher.publish_drive = Mock(side_effect=drive)
+        publisher.retry_git = Mock(side_effect=git)
+        scheduler = PublicationRetryScheduler(min_delay=.01, max_delay=.02)
+        try:
+            publisher.queue_publication(scheduler, archive,
+                dict(pipeline='Pipeline_172', set='first'), directory / 'first.json')
+            self.assertTrue(started_git.wait(2))
+            second = publisher.queue_publication(scheduler, archive,
+                dict(pipeline='Pipeline_172', set='second'), directory / 'second.json')
+            self.assertTrue(second_drive.wait(2))
+            self.assertFalse(release_git.is_set())
+            release_git.set()
+            self.assertTrue(scheduler.drain(2))
+            self.assertEqual(scheduler.status('drive', second)['state'], 'succeeded')
+        finally:
+            release_git.set()
+            scheduler.close(drain=False, timeout=2)
+
+    def test_native_git_adapter_preserves_retryable_auth_and_transport_failures(self):
+        store = GitHubBackupIndexStore()
+        for status in (401, 403):
+            response = subprocess.CompletedProcess([], 1,
+                f'HTTP/2.0 {status} Unauthorized\r\ncontent-type: application/json\r\n\r\n{{}}'.encode(), b'unauthorized')
+            with self.subTest(status=status), patch('daqr.config.pipeline_backup_index.subprocess.run', return_value=response):
+                with self.assertRaises(GitHubUnavailable):
+                    store.api('git/refs/heads/main')
+        response = subprocess.CompletedProcess([], 1, b'', b'dial tcp: no such host')
+        with patch('daqr.config.pipeline_backup_index.subprocess.run', return_value=response):
+            with self.assertRaises(GitHubUnavailable):
+                store.api('git/refs/heads/main')
+        with patch('daqr.config.pipeline_backup_index.subprocess.run', side_effect=subprocess.TimeoutExpired('gh', 60)):
+            with self.assertRaises(GitHubUnavailable):
+                store.api('git/refs/heads/main')
+        response = subprocess.CompletedProcess([], 1, b'HTTP/2.0 422 Invalid\r\n\r\n{}', b'invalid data')
+        with patch('daqr.config.pipeline_backup_index.subprocess.run', return_value=response):
+            with self.assertRaises(RuntimeError) as raised:
+                store.api('git/refs/heads/main')
+            self.assertNotIsInstance(raised.exception, GitHubUnavailable)
 
 
 if __name__ == '__main__':
